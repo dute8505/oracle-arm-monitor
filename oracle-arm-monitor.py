@@ -99,9 +99,14 @@ TELEGRAM_CHAT_ID = env("TELEGRAM_CHAT_ID")
 CHECK_INTERVAL = int(env("CHECK_INTERVAL", "60"))
 
 # 冲刺模式：容量满时临时切换到短间隔重试
+SPRINT_MODE = env("SPRINT_MODE", "true").lower() == "true"
 burst_until = 0.0
-burst_interval = 5  # 冲刺时每 5 秒试一次
+burst_interval = 3  # 冲刺时每 3 秒试一次（不要太快，避免限流）
 burst_duration = 30  # 冲刺窗口持续 30 秒
+last_burst_trigger = 0.0  # 上次触发冲刺的时间
+burst_cooldown = 300  # 冲刺冷却：5 分钟内不重复触发
+capacity_seen_recently = False  # 最近是否检测到过容量可用
+capacity_check_count = 0  # 连续容量满计数
 # =============================
 
 
@@ -268,6 +273,7 @@ def try_create_instance_sdk(compute_client, network_client):
 
 def check_and_create_api():
     """纯 API 方式 (无 oci sdk)"""
+    global capacity_seen_recently
     base_url = f"https://iaas.{REGION}.oraclecloud.com"
     
     # 1. 检查 shape 可用性 (list shapes)
@@ -280,6 +286,7 @@ def check_and_create_api():
             shapes = resp.json()
             arm_available = any(s.get("shape") == SHAPE for s in shapes)
             if arm_available:
+                capacity_seen_recently = True  # 容量在列表中 = 有可能可用
                 print(f"[{now()}] {SHAPE} 出现在 shape 列表中，尝试创建...")
                 return try_create_instance_api(base_url)
             else:
@@ -342,11 +349,30 @@ def try_create_instance_api(base_url):
 
 
 def trigger_burst():
-    """命中容量满时触发冲刺模式：30秒内每5秒快速重试"""
-    global burst_until
+    """命中容量满时触发冲刺模式，带冷却时间"""
+    global burst_until, last_burst_trigger, capacity_check_count
     import time
-    burst_until = time.time() + burst_duration
-    print(f"[{now()}] 触发冲刺模式（{burst_duration}秒窗口）")
+    now_ts = time.time()
+    capacity_check_count += 1
+
+    if not SPRINT_MODE:
+        return
+
+    # 冷却期内不触发
+    if now_ts - last_burst_trigger < burst_cooldown:
+        remaining = int(burst_cooldown - (now_ts - last_burst_trigger))
+        print(f"[{now()}] 冲刺冷却中（还剩 {remaining}s），跳过")
+        return
+
+    # 只有在最近检测到过容量可用时才冲刺（说明容量在波动）
+    # 连续 3 次以上容量满也触发（可能是新区域刚开容量）
+    if capacity_seen_recently or capacity_check_count >= 3:
+        burst_until = now_ts + burst_duration
+        last_burst_trigger = now_ts
+        capacity_check_count = 0
+        print(f"[{now()}] 触发冲刺模式（{burst_duration}秒窗口，间隔{burst_interval}s）")
+    else:
+        print(f"[{now()}] 容量满（第{capacity_check_count}次），等待容量波动后再冲刺")
 
 
 def send_notification(msg):
@@ -378,6 +404,7 @@ def main():
         sys.exit(0 if ok else 1)
 
     print(f"甲骨文 ARM 监控启动 | 区域: {REGION} | 间隔: {CHECK_INTERVAL}s")
+    print(f"冲刺模式: {'开启' if SPRINT_MODE else '关闭'}")
     print(f"目标: {SHAPE} ({OCPUS}C/{MEMORY_IN_GBS}G)")
     print(f"AD 列表: {', '.join(get_availability_domains())}")
     print("=" * 50)
