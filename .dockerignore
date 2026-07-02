@@ -1,0 +1,24 @@
+# Version control
+.git
+.github
+
+# Runtime data (mounted as volume at runtime, must not be baked into image)
+data
+
+# Documentation
+*.md
+
+# Environment files (contain sensitive credentials)
+.env
+.env.*
+!.env.example
+
+# Python caches
+__pycache__
+*.pyc
+.pytest_cache
+
+# Build/deploy artifacts
+Dockerfile
+docker-compose.yml
+.gitignore
